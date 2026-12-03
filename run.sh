@@ -6,7 +6,7 @@
 #SBATCH --mem=128G
 #SBATCH --mail-type=ALL
 #SBATCH --mail-user=25242748@students.lincoln.ac.uk
-#SBATCH --time=16:00:00
+#SBATCH --time=22:00:00
 #SBATCH --output=logs/slurm_%j.log
 #SBATCH --error=logs/slurm_%j.err
 #SBATCH --nodelist=hpc-novel-gpu[01-06]
