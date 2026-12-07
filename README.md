@@ -24,7 +24,7 @@ analysis/           offline scoring of finished runs (Python 3 only)
   compare.py        side-by-side tables across runs and seeds
   common.py         shared CSV and run-config helpers
 tools/              occasional jobs, not part of a normal run
-  fetch_data.py     bulk dataset download with reachability checks
+  fetch_data.py     download and check every dataset
   cost_benchmark.py per-signal compute cost in isolation
   write_distributions.py  rebuild class proportions for old Dirichlet runs
 slurm/              cluster job scripts (submit from the repo root)
@@ -37,7 +37,7 @@ Everything runs as a module from the repository root, e.g.
 ## Running on the cluster
 
 ```bash
-sbatch slurm/fetch.sh --only cifar100          # once per dataset
+sbatch slurm/fetch.sh                          # every dataset, once (~5 GB)
 sbatch slurm/run.sh --dataset cifar100 --scenario split
 sbatch slurm/analyse.sh logs/cifar100_split
 python -m analysis.compare --all               # once several runs are scored

@@ -18,8 +18,9 @@ synthetic shift" ablation a one-line config change.
     python -m fcl.datasets --download cifar100   # fetch or verify one
 
 The Slurm launcher calls --download once before starting clients, so they
-never race on the same archive. For bulk fetching on a login node, with
-reachability checks, use tools/fetch_data.py.
+never race on the same archive. To fetch every dataset up front, including
+the ones this cannot download (PACS, Tiny ImageNet, CIFAR-100-C), run
+`sbatch slurm/fetch.sh`.
 """
 
 import os
@@ -125,6 +126,24 @@ def _pacs():
         ds.targets = [s[1] for s in ds.samples]
         return ds
     return build
+
+
+# torchvision 0.19 downloads EuroSAT from DFKI, whose certificate fails;
+# later torchvision releases switched to this Hugging Face mirror of the
+# same zip (same checksum).
+EUROSAT_URL = ("https://huggingface.co/datasets/torchgeo/eurosat/resolve/"
+               "c877bcd43f099cd0196738f714544e355477f3fd/EuroSAT.zip")
+EUROSAT_MD5 = "c8fa014336c82ac7804f0398fcb19387"
+
+
+def _eurosat_fetch(root):
+    """Put the zip where torchvision looks (<root>/eurosat/2750), so its own
+    download step finds the data and never contacts DFKI."""
+    from torchvision.datasets.utils import download_and_extract_archive
+    base = os.path.join(root, "eurosat")
+    if not os.path.isdir(os.path.join(base, "2750")):
+        download_and_extract_archive(EUROSAT_URL, download_root=base,
+                                     md5=EUROSAT_MD5, remove_finished=True)
 
 
 def _eurosat():
@@ -282,18 +301,20 @@ register(DatasetSpec(
     name="tinyimagenet", num_classes=200,
     builder=_imagefolder("tiny-imagenet-200"),
     needs_manual_download=True, data_dir="tiny-imagenet-200",
-    notes="Run tools/fetch_data.py --only tinyimagenet on a login node; "
-          "it downloads the zip and reorganises val/ into class folders."))
+    notes="Fetch with: sbatch slurm/fetch.sh --only tinyimagenet (it also "
+          "reorganises val/ into class folders)."))
 
 register(DatasetSpec(
     name="pacs", num_classes=7, builder=_pacs(),
     native_domains=["photo", "art_painting", "cartoon", "sketch"],
     needs_manual_download=True,
     notes="Four real domains, 7 classes, ~10k images. The cheap answer to "
-          "the objection that synthetic corruptions are not domain shift."))
+          "the objection that synthetic corruptions are not domain shift. "
+          "Fetch with: sbatch slurm/fetch.sh --only pacs"))
 
 register(DatasetSpec(
     name="eurosat", num_classes=10, builder=_eurosat(),
+    fetch=_eurosat_fetch,
     mean=[0.344, 0.380, 0.408], std=[0.203, 0.137, 0.115],
     notes="Satellite imagery, auto-downloaded. ImageNet pretraining "
           "transfers poorly here, which is the point: it tests whether the "
@@ -305,8 +326,8 @@ register(DatasetSpec(
     native_domains=["clean"] + CIFAR100C_CORRUPTIONS,
     needs_manual_download=True, data_dir="CIFAR-100-C",
     notes="Standard corruption benchmark (Hendrycks & Dietterich 2019). "
-          "Run tools/fetch_data.py --only cifar100c, or extract "
-          "CIFAR-100-C.tar from https://zenodo.org/record/3555552 so that "
+          "Fetch with: sbatch slurm/fetch.sh --only cifar100c, or extract "
+          "CIFAR-100-C.tar from https://zenodo.org/records/3555552 so that "
           "<root>/CIFAR-100-C/*.npy exists. Corruptions apply to "
           "evaluation only."))
 
