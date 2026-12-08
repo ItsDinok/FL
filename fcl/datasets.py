@@ -269,13 +269,38 @@ def _medmnist(flag, n_classes):
     return build
 
 
+# MedMNIST's own downloader uses Zenodo, which some clusters cannot reach.
+# This Hugging Face mirror holds the same files. Either way the download is
+# checked against the MD5 that medmnist publishes, so a copy that differs
+# from the official one is rejected.
+MEDMNIST_MIRROR = ("https://huggingface.co/datasets/albertvillanova/"
+                   "medmnist-v2/resolve/main/data/{flag}.npz")
+
+
 def _medmnist_fetch(flag):
     def fetch(root):
+        import socket
+        from torchvision.datasets.utils import check_integrity, download_url
         medmnist = _import_medmnist()
-        cls = getattr(medmnist, medmnist.INFO[flag]["python_class"])
+        info = medmnist.INFO[flag]
+        path = os.path.join(root, f"{flag}.npz")
         os.makedirs(root, exist_ok=True)
-        for split in ("train", "test"):
-            cls(split=split, root=root, download=True, as_rgb=True)
+        old_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(60)      # an unreachable host fails, not hangs
+        try:
+            if not check_integrity(path, info["MD5"]):
+                try:
+                    download_url(MEDMNIST_MIRROR.format(flag=flag), root,
+                                 filename=f"{flag}.npz", md5=info["MD5"])
+                except Exception as e:
+                    print(f"  {flag}: mirror failed ({e}); trying Zenodo")
+                    if os.path.exists(path):
+                        os.remove(path)       # never leave a bad copy behind
+            cls = getattr(medmnist, info["python_class"])
+            for split in ("train", "test"):  # Zenodo, only if still missing
+                cls(split=split, root=root, download=True, as_rgb=True)
+        finally:
+            socket.setdefaulttimeout(old_timeout)
     return fetch
 
 

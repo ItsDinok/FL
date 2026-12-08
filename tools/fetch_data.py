@@ -18,10 +18,14 @@ Where each dataset comes from:
     cifar10, cifar100      torchvision (cs.toronto.edu)
     eurosat                Hugging Face mirror (torchgeo/eurosat)
     pathmnist, dermamnist,
-    bloodmnist             medmnist package (Zenodo)
+    bloodmnist             Hugging Face mirror (albertvillanova/medmnist-v2),
+                           then Zenodo; checked against medmnist's MD5s
     tinyimagenet           cs231n.stanford.edu; val/ is reorganised into
                            class folders for ImageFolder
-    cifar100c              Zenodo record 3555552
+    cifar100c              Zenodo record 3555552 only. If this machine cannot
+                           reach Zenodo, download CIFAR-100-C.tar elsewhere,
+                           copy it into data/ and rerun: it is checked and
+                           unpacked without touching the network
     pacs                   Hugging Face (flwrlabs/pacs: one parquet file,
                            unpacked to <domain>/<class>/ image folders),
                            falling back to DomainBed's Google Drive zip
@@ -51,6 +55,7 @@ TINYIMAGENET_URL = "http://cs231n.stanford.edu/tiny-imagenet-200.zip"
 TINYIMAGENET_MD5 = "90528d7ca1a48142e341f4ef8d21d0de"
 CIFAR100C_URL = ("https://zenodo.org/records/3555552/files/"
                  "CIFAR-100-C.tar?download=1")
+CIFAR100C_MD5 = "11f0ed0f1191edbf9fa23466ae6021d3"
 PACS_PARQUET_URL = ("https://huggingface.co/datasets/flwrlabs/pacs/resolve/"
                     "main/data/train-00000-of-00001.parquet")
 PACS_GDRIVE_ID = "1JFr8f805nMUelQWWmfnJR3y4_SYoN5Pd"    # DomainBed's copy
@@ -130,6 +135,19 @@ def download(url, dest, label, md5=None):
     return False
 
 
+def obtain(url, dest, label, md5=None):
+    """Use a copy already at dest if it checks out, else download it."""
+    if os.path.exists(dest):
+        if md5 is None or md5sum(dest) == md5:
+            print(f"    using the {os.path.basename(dest)} already in "
+                  f"{os.path.dirname(dest) or '.'}/")
+            return True
+        print(f"    {os.path.basename(dest)} is there but its checksum is "
+              "wrong; downloading again")
+        os.remove(dest)
+    return download(url, dest, label, md5=md5)
+
+
 def extract(path, into):
     print(f"    extracting {os.path.basename(path)} ...", flush=True)
     if path.endswith(".zip"):
@@ -178,8 +196,8 @@ def fetch_tinyimagenet():
     root = os.path.join(DATA, "tiny-imagenet-200")
     if not os.path.isdir(os.path.join(root, "train")):
         z = os.path.join(DATA, "tiny-imagenet-200.zip")
-        if not download(TINYIMAGENET_URL, z, "tiny-imagenet",
-                        md5=TINYIMAGENET_MD5):
+        if not obtain(TINYIMAGENET_URL, z, "tiny-imagenet",
+                      md5=TINYIMAGENET_MD5):
             return False, TINYIMAGENET_URL
         extract(z, DATA)
 
@@ -204,7 +222,7 @@ def fetch_tinyimagenet():
 
 def fetch_cifar100c():
     tar = os.path.join(DATA, "CIFAR-100-C.tar")
-    if not download(CIFAR100C_URL, tar, "CIFAR-100-C"):
+    if not obtain(CIFAR100C_URL, tar, "CIFAR-100-C", md5=CIFAR100C_MD5):
         return False, CIFAR100C_URL
     move_aside(os.path.join(DATA, "CIFAR-100-C"))
     extract(tar, DATA)
@@ -230,8 +248,7 @@ def _pacs_from_huggingface(final):
         return False
     print("    source: Hugging Face (flwrlabs/pacs)")
     parquet = os.path.join(DATA, "pacs.parquet")
-    if not os.path.exists(parquet) and \
-            not download(PACS_PARQUET_URL, parquet, "PACS"):
+    if not obtain(PACS_PARQUET_URL, parquet, "PACS"):
         return False
 
     names = _pacs_label_names(parquet) or list(PACS_CLASSES)
@@ -308,10 +325,16 @@ HANDLERS = {
     "tinyimagenet": (fetch_tinyimagenet, "http://cs231n.stanford.edu"),
     "cifar100c": (fetch_cifar100c, "https://zenodo.org"),
     "pacs": (fetch_pacs, None),
-    "pathmnist": (via_registry("pathmnist"), "https://zenodo.org"),
-    "dermamnist": (via_registry("dermamnist"), "https://zenodo.org"),
-    "bloodmnist": (via_registry("bloodmnist"), "https://zenodo.org"),
+    "pathmnist": (via_registry("pathmnist"), "https://huggingface.co"),
+    "dermamnist": (via_registry("dermamnist"), "https://huggingface.co"),
+    "bloodmnist": (via_registry("bloodmnist"), "https://huggingface.co"),
 }
+
+# a file copied into data/ by hand that the handler can finish from without
+# the network, so an unreachable host is no reason to skip it
+BROUGHT_IN = {"tinyimagenet": "tiny-imagenet-200.zip",
+              "cifar100c": "CIFAR-100-C.tar",
+              "pacs": "pacs.parquet"}
 
 # what must exist under the data root for a dataset to count as fetched
 ON_DISK = {"cifar100": "cifar-100-python",
@@ -334,16 +357,20 @@ BY_HAND = {
     "tinyimagenet": f"put {os.path.basename(TINYIMAGENET_URL)} from "
                     "cs231n.stanford.edu in data/ and rerun (the rerun "
                     "unzips it and fixes val/)",
-    "cifar100c": "extract CIFAR-100-C.tar from zenodo.org/records/3555552 "
-                 "into data/",
+    "cifar100c": "download CIFAR-100-C.tar (2.9 GB) from zenodo.org/records/"
+                 "3555552 on a machine that reaches Zenodo, copy it into "
+                 "data/ and rerun",
     "pacs": "put data/train-00000-of-00001.parquet from huggingface.co/"
             "datasets/flwrlabs/pacs in data/ as pacs.parquet and rerun",
-    "pathmnist": "put pathmnist.npz from zenodo.org/records/10519652 in data/ "
-                 "(needs the medmnist package to load)",
-    "dermamnist": "put dermamnist.npz from zenodo.org/records/10519652 in data/ "
-                  "(needs the medmnist package to load)",
-    "bloodmnist": "put bloodmnist.npz from zenodo.org/records/10519652 in data/ "
-                  "(needs the medmnist package to load)",
+    "pathmnist": "copy pathmnist.npz from huggingface.co/datasets/albertvillanova/"
+                 "medmnist-v2 (data/) or zenodo.org/records/10519652 into "
+                 "data/ and rerun",
+    "dermamnist": "copy dermamnist.npz from huggingface.co/datasets/albertvillanova/"
+                  "medmnist-v2 (data/) or zenodo.org/records/10519652 into "
+                  "data/ and rerun",
+    "bloodmnist": "copy bloodmnist.npz from huggingface.co/datasets/albertvillanova/"
+                  "medmnist-v2 (data/) or zenodo.org/records/10519652 into "
+                  "data/ and rerun",
 }
 
 
@@ -400,7 +427,9 @@ def main(argv=None):
             continue
         handler, host = HANDLERS[name]
         print(f"=== {name} ===", flush=True)
-        if host and not reachable(host):
+        brought_in = name in BROUGHT_IN and \
+            os.path.exists(os.path.join(DATA, BROUGHT_IN[name]))
+        if host and not brought_in and not reachable(host):
             print(f"    {host} is unreachable from this node\n")
             continue
         try:
