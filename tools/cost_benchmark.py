@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 cost_benchmark.py — marginal per-signal computational cost.
 
@@ -31,9 +30,9 @@ Reported alongside the marginal cost is the *incremental* cost of adding
 each signal to a monitor that already computes the cheapest full
 detector, which is the number that matters when choosing what to deploy.
 
-Usage:
-    python3 cost_benchmark.py                 # defaults, ~2 min on a GPU
-    python3 cost_benchmark.py --repeats 20 --probe-batches 4
+Usage (from the repository root):
+    python -m tools.cost_benchmark                 # defaults, ~2 min on a GPU
+    python -m tools.cost_benchmark --repeats 20 --probe-batches 4
 Writes cost_benchmark.csv.
 """
 
@@ -44,13 +43,11 @@ import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision.models import vit_b_16, ViT_B_16_Weights
+
+from fcl import config
+from fcl.monitor import summarise
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-PROBE_LAYERS = {"block3": 3, "block7": 7, "block11": 11}
-PARAM_FILTERS = ("heads", "encoder.layers.encoder_layer_10",
-                 "encoder.layers.encoder_layer_11",
-                 "encoder.pos_embedding", "class_token")
 
 
 def sync():
@@ -69,8 +66,9 @@ def timed(fn, repeats, warmup=2):
     return (time.perf_counter() - t0) / repeats * 1000.0   # ms
 
 
-def main():
-    ap = argparse.ArgumentParser()
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--repeats", type=int, default=10)
     ap.add_argument("--probe-batches", type=int, default=4)
     ap.add_argument("--batch-size", type=int, default=32)
@@ -78,18 +76,20 @@ def main():
     ap.add_argument("--blocks", type=int, default=3,
                     help="number of stored block snapshots to compare against")
     ap.add_argument("--num-classes", type=int, default=100)
+    ap.add_argument("--model", default="vit_b_16",
+                    choices=sorted(config.MODELS))
     ap.add_argument("--out", default="cost_benchmark.csv")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     print(f"device: {DEVICE}, repeats: {args.repeats}")
-    model = vit_b_16(weights=ViT_B_16_Weights.IMAGENET1K_V1)
-    model.heads.head = nn.Linear(model.heads.head.in_features,
-                                 args.num_classes)
+    model_cfg = config.MODELS[args.model]
+    model = config.build_model(args.model, args.num_classes)
     model = model.to(DEVICE).eval()
     criterion = nn.CrossEntropyLoss()
 
     params = [p for n, p in model.named_parameters()
-              if p.requires_grad and any(f in n for f in PARAM_FILTERS)]
+              if p.requires_grad
+              and any(f in n for f in model_cfg["param_filters"])]
 
     # synthetic data of the right shape — cost is shape-dependent, not
     # content-dependent, so random tensors give the same timings
@@ -107,12 +107,13 @@ def main():
 
     def hook(name):
         def f(_m, _i, out):
-            acts[name] = out[:, 0, :].detach()
+            acts[name] = summarise(out).detach()
         return f
 
-    handles = [model.encoder.layers[i].register_forward_hook(hook(n))
-               for n, i in PROBE_LAYERS.items()]
-    handles.append(model.encoder.ln.register_forward_hook(hook("final")))
+    handles = [model.get_submodule(path).register_forward_hook(hook(n))
+               for n, path in model_cfg["probe_layers"].items()]
+    handles.append(model.get_submodule(model_cfg["final_layer"])
+                   .register_forward_hook(hook("final")))
 
     # ── primitive operations ────────────────────────────────────────
     def fwd_probe():
@@ -195,9 +196,8 @@ def main():
         "weight_div_task":   prim["weight_arith"],
         "proto_drift":       prim["anchor_forward"],
         "centroid_drift":    prim["anchor_forward"],
-        "cka_block3":        prim["anchor_forward"],
-        "cka_block7":        prim["anchor_forward"],
-        "cka_block11":       prim["anchor_forward"],
+        **{f"cka_{k}": prim["anchor_forward"]
+           for k in model_cfg["probe_layers"]},
         "cka_final":         prim["anchor_forward"],
     }
 

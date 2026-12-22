@@ -1,6 +1,6 @@
 """
-preflight.py — unified intervention-signal benchmark for federated continual
-learning.
+monitor.py — the intervention-signal monitor for federated continual
+learning. (Previously preflight.py.)
 
 Research question this serves:
     Which intervention signal provides the earliest and most reliable
@@ -8,15 +8,20 @@ Research question this serves:
 
 Signal taxonomy (all computed per client per round under one protocol):
 
-  Performance-based (post-training):
-    ref_loss        loss on reference buffer of past-task data
-    ref_acc         accuracy on reference buffer
+  Predictive (pre-training):
+    new_loss        zero-shot loss on incoming data (drift trigger)
+    new_entropy     mean prediction entropy on incoming data
+    pred_dL_old     -lr * k * <g_old, g_new>  (1st-order forgetting estimate)
 
   Gradient-based (pre-training):
     grad_norm_new   ||g_new||  on incoming probe batches
     grad_norm_old   ||g_old||  on reference buffer
     grad_cos        cos(g_old, g_new)
     grad_inner      <g_old, g_new>
+
+  Performance-based (post-training):
+    ref_loss        loss on reference buffer of past-task data
+    ref_acc         accuracy on reference buffer
 
   Weight-space (post-training):
     weight_div_round  L2 distance moved this round (param subset)
@@ -25,57 +30,67 @@ Signal taxonomy (all computed per client per round under one protocol):
   Representation-space (post-training, on stored anchor sets):
     proto_drift     mean L2 drift of per-class CLS prototypes vs task-end
     centroid_drift  L2 drift of overall embedding centroid vs task-end
-    cka_block{3,7,11}, cka_final
+    cka_<layer>, cka_final
                     linear CKA between current and task-end activations
-                    at early/mid/late encoder blocks and final embedding
-
-  Predictive (pre-training):
-    new_loss        zero-shot loss on incoming data (drift trigger)
-    new_entropy     mean prediction entropy on incoming data
-    pred_dL_old     -lr * k * <g_old, g_new>  (1st-order forgetting estimate)
+                    at the model's probe layers and final embedding
 
   Cost accounting:
     t_grad_ms, t_weight_ms, t_repr_ms, t_perf_ms  wall-clock per group
 
 Anchors: at the final round of each task the monitor snapshots (a) a small
 fixed set of that task's images, (b) their activations at probe layers,
-(c) per-class CLS prototypes, and (d) the current weights (subset). All
+(c) per-class prototypes of the final embedding, and (d) the current
+weights (subset). All
 later drift/CKA/divergence values are measured against these snapshots, so
 each signal answers: "how far has the model moved from the state that
 solved task T?"
+
+Which parameters and layers are probed is model-specific and comes from
+fcl.config.MODELS. A layer's output is reduced to one vector per image by
+its shape: the CLS token of a transformer block (batch, tokens, dim), the
+spatial mean of a convolutional stage (batch, channels, h, w). All
+measurements run in eval mode, so BatchNorm statistics are never updated
+by monitoring.
 """
 
+import random
 import time
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-DEFAULT_PARAM_FILTERS = (
-    "heads",
-    "encoder.layers.encoder_layer_10",
-    "encoder.layers.encoder_layer_11",
-    "encoder.pos_embedding",
-    "class_token",
-)
-PROBE_LAYERS = {"block3": 3, "block7": 7, "block11": 11}
-
 NAN = float("nan")
 
-SIGNAL_COLUMNS = [
-    # predictive / gradient (pre-training)
-    "new_loss", "new_entropy",
-    "grad_norm_new", "grad_norm_old", "grad_cos", "grad_inner", "pred_dL_old",
-    # performance (post-training)
-    "ref_loss", "ref_acc",
-    # weight-space (post-training)
-    "weight_div_round", "weight_div_task",
-    # representation-space (post-training)
-    "proto_drift", "centroid_drift",
-    "cka_block3", "cka_block7", "cka_block11", "cka_final",
-    # cost accounting
-    "t_grad_ms", "t_perf_ms", "t_weight_ms", "t_repr_ms",
-]
+
+def signal_columns(probe_layers):
+    """CSV column order for signals_client*.csv."""
+    return [
+        # predictive / gradient (pre-training)
+        "new_loss", "new_entropy",
+        "grad_norm_new", "grad_norm_old", "grad_cos", "grad_inner",
+        "pred_dL_old",
+        # performance (post-training)
+        "ref_loss", "ref_acc",
+        # weight-space (post-training)
+        "weight_div_round", "weight_div_task",
+        # representation-space (post-training)
+        "proto_drift", "centroid_drift",
+        *[f"cka_{k}" for k in probe_layers], "cka_final",
+        # cost accounting
+        "t_grad_ms", "t_perf_ms", "t_weight_ms", "t_repr_ms",
+    ]
+
+
+def summarise(out):
+    """One vector per image from a layer's output."""
+    if isinstance(out, (tuple, list)):
+        out = out[0]
+    if out.dim() == 4:                   # (B, C, H, W): convolutional stage
+        return out.mean(dim=(2, 3))
+    if out.dim() == 3:                   # (B, tokens, D): transformer block
+        return out[:, 0, :]              # the CLS token
+    return out.flatten(1)
 
 
 def _linear_cka(X: torch.Tensor, Y: torch.Tensor) -> float:
@@ -89,7 +104,7 @@ def _linear_cka(X: torch.Tensor, Y: torch.Tensor) -> float:
 
 class SignalMonitor:
     def __init__(self, model: nn.Module, lr: float,
-                 param_filters=DEFAULT_PARAM_FILTERS,
+                 param_filters, probe_layers, final_layer,
                  buffer_capacity: int = 512,
                  anchors_per_task: int = 64,
                  probe_batches: int = 4,
@@ -100,6 +115,8 @@ class SignalMonitor:
         self.probe_batches = probe_batches
         self.batch_size = batch_size
         self.anchors_per_task = anchors_per_task
+        self.probe_layers = dict(probe_layers)
+        self.columns = signal_columns(self.probe_layers)
         self._rng = torch.Generator().manual_seed(seed)
         self._criterion = nn.CrossEntropyLoss()
 
@@ -118,12 +135,15 @@ class SignalMonitor:
         self._prev_round_w = None   # weights at end of previous round
         self._task_end_w = None     # weights at end of previous task
 
-        # forward hooks capture CLS token at probe layers + final embedding
+        # forward hooks record the probe layers and the final embedding,
+        # but only during the monitor's own forward passes (_embed)
         self._acts = {}
-        enc = model.encoder
-        for name, idx in PROBE_LAYERS.items():
-            enc.layers[idx].register_forward_hook(self._make_hook(name))
-        enc.ln.register_forward_hook(self._make_hook("final"))
+        self._capturing = False
+        for name, path in self.probe_layers.items():
+            model.get_submodule(path).register_forward_hook(
+                self._make_hook(name))
+        model.get_submodule(final_layer).register_forward_hook(
+            self._make_hook("final"))
 
     @property
     def device(self):
@@ -133,7 +153,8 @@ class SignalMonitor:
 
     def _make_hook(self, name):
         def hook(_m, _i, out):
-            self._acts[name] = out[:, 0, :].detach()   # CLS token
+            if self._capturing:
+                self._acts[name] = summarise(out).detach()
         return hook
 
     # ── low-level helpers ────────────────────────────────────────────────
@@ -179,11 +200,15 @@ class SignalMonitor:
 
     @torch.no_grad()
     def _embed(self, x):
-        """Forward pass returning dict of CLS activations at probe layers."""
+        """Forward pass returning {layer: one vector per image}."""
         was = self.model.training
         self.model.eval()
         self._acts.clear()
-        self.model(x)
+        self._capturing = True
+        try:
+            self.model(x)
+        finally:
+            self._capturing = False
         out = {k: v.clone() for k, v in self._acts.items()}
         if was:
             self.model.train()
@@ -192,7 +217,6 @@ class SignalMonitor:
     # ── lifecycle ─────────────────────────────────────────────────────────
     def add_to_buffer(self, dataset, n: int = 128):
         """Reservoir-sample past-task data into the reference buffer."""
-        import random
         rng = random.Random(self._seen)
         for i in rng.sample(range(len(dataset)), min(n, len(dataset))):
             img, label = dataset[i]
@@ -209,7 +233,6 @@ class SignalMonitor:
     def snapshot_task(self, task_id: int, dataset):
         """Call at the END of a task's final round: store anchors,
         activations, prototypes, and weights for later drift measurement."""
-        import random
         rng = random.Random(1000 + task_id)
         idx = rng.sample(range(len(dataset)),
                          min(self.anchors_per_task, len(dataset)))
@@ -239,7 +262,7 @@ class SignalMonitor:
     # ── the two measurement calls ────────────────────────────────────────
     def pre_training(self, new_loader, planned_steps: int) -> dict:
         """Gradient + predictive signals, computed BEFORE training."""
-        out = {k: NAN for k in SIGNAL_COLUMNS}
+        out = {k: NAN for k in self.columns}
         t0 = time.perf_counter()
 
         probe = []
@@ -316,7 +339,7 @@ class SignalMonitor:
         t0 = time.perf_counter()
         if self.snapshots:
             proto_ds, cent_ds = [], []
-            ckas = {k: [] for k in list(PROBE_LAYERS) + ["final"]}
+            ckas = {k: [] for k in list(self.probe_layers) + ["final"]}
             for snap in self.snapshots.values():
                 xs = snap["x"]
                 cur_parts = []

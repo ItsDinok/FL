@@ -5,9 +5,9 @@ Dataset- and scenario-agnostic: everything that varies comes from
 config.py, datasets.py and scenarios.py, so a new dataset or scenario
 requires no change here.
 
-    python client.py --dataset cifar100 --scenario split --cid 0
-    python client.py --dataset pacs --scenario domain --cid 0 \
-                     --intra-round-eval
+    python -m fcl.client --dataset cifar100 --scenario split --cid 0
+    python -m fcl.client --dataset pacs --scenario domain --cid 0 \\
+                         --intra-round-eval
 
 Per round each client:
   1. computes pre-training signals (gradient + predictive families)
@@ -17,8 +17,11 @@ Per round each client:
   4. writes signals, metrics and (optionally) step-level accuracy to CSV
   5. snapshots anchors at round 1 and at each block's final round
 
-Scoring afterwards:
-    python horizon.py --logs <logs dir> --mode <task|class> --sweep
+Files written to the run's logs directory:
+    metrics_client<i>.csv       per-unit retained accuracy, every round
+    signals_client<i>.csv       every monitor signal, every round
+    steps_client<i>.csv         mid-round accuracy (--intra-round-eval)
+    distribution_client<i>.csv  per-block class proportions (dirichlet)
 """
 
 import argparse
@@ -33,8 +36,8 @@ import flwr as fl
 import torch
 import torch.nn as nn
 
-import config
-from preflight import SignalMonitor, SIGNAL_COLUMNS
+from . import config
+from .monitor import SignalMonitor
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -68,8 +71,8 @@ def gpu_slot(lock_dir, slots, poll_s=2.0):
 
 
 def train(model, loader, epochs, lr, probe=None, probe_every=50):
-    """probe(step) fires at step 0 — before any update of this round —
-    and every probe_every optimiser steps thereafter."""
+    """probe(step) fires at step 0, before any update of this round, and
+    every probe_every optimiser steps thereafter."""
     model.train()
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
@@ -106,13 +109,21 @@ def evaluate_loader(model, loader):
     return loss / max(total, 1), correct / max(total, 1)
 
 
+def append_row(path, row):
+    with open(path, "a", newline="") as f:
+        csv.writer(f).writerow(row)
+
+
 class SignalClient(fl.client.NumPyClient):
     def __init__(self, cid, args, scenario):
         self.cid, self.args, self.sc = cid, args, scenario
+        model_cfg = config.MODELS[args.model]
         self.model = config.build_model(args.model, scenario.num_classes)
         self.monitor = SignalMonitor(
-            self.model, lr=args.lr, seed=cid,
-            param_filters=config.MODELS[args.model]["filters"])
+            self.model, lr=args.lr, seed=cid, batch_size=args.batch_size,
+            param_filters=model_cfg["param_filters"],
+            probe_layers=model_cfg["probe_layers"],
+            final_layer=model_cfg["final_layer"])
         self._cache = {}
         self.units = scenario.eval_units()
         self.unit_names = [scenario.unit_name(u) for u in self.units]
@@ -123,31 +134,21 @@ class SignalClient(fl.client.NumPyClient):
             self.dir, ".gpu_slots_"
             + os.environ.get("CUDA_VISIBLE_DEVICES", "0").replace(",", "_"))
 
+        acc_cols = [f"acc_{n}" for n in self.unit_names] + ["acc_mean"]
         self.metrics_csv = self._init_csv(
-            f"metrics_client{cid}.csv",
-            ["round", "block", "loss"]
-            + [f"acc_{n}" for n in self.unit_names] + ["acc_mean"])
+            f"metrics_client{cid}.csv", ["round", "block", "loss"] + acc_cols)
         self.signals_csv = self._init_csv(
             f"signals_client{cid}.csv",
-            ["round", "block", "gated"] + SIGNAL_COLUMNS)
-        # class-migration scoring needs the per-block class proportions:
-        # horizon.py --mode class derives each class's effective task end
-        # from them. Deterministic, so written once at startup.
-        if hasattr(scenario, "distribution"):
-            path = os.path.join(self.dir, f"distribution_client{cid}.csv")
-            if not os.path.exists(path):
-                with open(path, "w", newline="") as f:
-                    w = csv.writer(f)
-                    w.writerow(["block"] + [f"p_{n}" for n in self.unit_names])
-                    for b in range(scenario.num_blocks):
-                        p = scenario.distribution(cid, b)
-                        w.writerow([b] + [f"{v:.6f}" for v in p])
-
+            ["round", "block", "gated"] + self.monitor.columns)
         self.steps_csv = self._init_csv(
             f"steps_client{cid}.csv",
-            ["round", "block", "step", "global_step"]
-            + [f"acc_{n}" for n in self.unit_names] + ["acc_mean"]
+            ["round", "block", "step", "global_step"] + acc_cols
         ) if args.intra_round_eval else None
+
+        if hasattr(scenario, "write_distribution"):
+            path = os.path.join(self.dir, f"distribution_client{cid}.csv")
+            if not os.path.exists(path):
+                scenario.write_distribution(path, cid)
 
         # smaller probe set for intra-round evaluation
         self.probe_units = {}
@@ -214,11 +215,10 @@ class SignalClient(fl.client.NumPyClient):
                 def probe(step):
                     accs = [evaluate_loader(self.model, ld)[1]
                             for ld in self.probe_units.values()]
-                    with open(self.steps_csv, "a", newline="") as f:
-                        csv.writer(f).writerow(
-                            [rnd, block, step, (rnd - 1) * steps + step]
-                            + [f"{x:.4f}" for x in accs]
-                            + [f"{sum(accs) / len(accs):.4f}"])
+                    append_row(self.steps_csv,
+                               [rnd, block, step, (rnd - 1) * steps + step]
+                               + [f"{x:.4f}" for x in accs]
+                               + [f"{sum(accs) / len(accs):.4f}"])
 
             train(self.model, train_loader, a.local_epochs, lr,
                   probe=probe, probe_every=a.probe_every_steps)
@@ -232,9 +232,8 @@ class SignalClient(fl.client.NumPyClient):
             self.model.to("cpu")
             torch.cuda.empty_cache()
 
-        with open(self.signals_csv, "a", newline="") as f:
-            csv.writer(f).writerow([rnd, block, gated]
-                                   + [f"{sig[k]:.6f}" for k in SIGNAL_COLUMNS])
+        append_row(self.signals_csv, [rnd, block, gated]
+                   + [f"{sig[k]:.6f}" for k in self.monitor.columns])
         self.monitor.add_to_buffer(train_loader.dataset, n=128)
 
         m = {f"c{self.cid}_block": block, f"c{self.cid}_gated": gated}
@@ -262,11 +261,10 @@ class SignalClient(fl.client.NumPyClient):
             torch.cuda.empty_cache()
 
         mean_acc = sum(per_unit.values()) / len(per_unit)
-        with open(self.metrics_csv, "a", newline="") as f:
-            csv.writer(f).writerow(
-                [rnd, block, f"{tot_loss / tot_n:.4f}"]
-                + [f"{per_unit[u]:.4f}" for u in self.units]
-                + [f"{mean_acc:.4f}"])
+        append_row(self.metrics_csv,
+                   [rnd, block, f"{tot_loss / tot_n:.4f}"]
+                   + [f"{per_unit[u]:.4f}" for u in self.units]
+                   + [f"{mean_acc:.4f}"])
 
         metrics = {f"c{self.cid}_acc_{self.sc.unit_name(u)}": a
                    for u, a in per_unit.items()}
@@ -275,13 +273,16 @@ class SignalClient(fl.client.NumPyClient):
         return float(tot_loss / tot_n), tot_n, metrics
 
 
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__)
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--cid", type=int, required=True)
-    ap.add_argument("--server", default=None)
+    ap.add_argument("--server", default=None,
+                    help="host:port (default 127.0.0.1:<--port>)")
     config.add_arguments(ap)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
+    torch.manual_seed(args.seed + args.cid)   # training shuffles, dropout
     sc = config.make_scenario(args)
     if args.cid == 0:
         print(config.summarise(args, sc), flush=True)
@@ -290,3 +291,7 @@ if __name__ == "__main__":
         server_address=args.server or f"127.0.0.1:{args.port}",
         client=SignalClient(args.cid, args, sc).to_client(),
     )
+
+
+if __name__ == "__main__":
+    main()

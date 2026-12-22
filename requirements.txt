@@ -1,6 +1,9 @@
-flwr
-scikit-learn
-torch
-torchvision
-numpy
-pandas
+# Pinned to match the container image (see Dockerfile). In the image,
+# torch and torchvision already come from the base layer; pip just checks
+# them. flwr 1.11 needs numpy < 2, and the code uses its start_server /
+# start_client API, which later Flower releases have been moving away from.
+torch==2.4.1
+torchvision==0.19.1
+flwr==1.11.1
+numpy<2
+medmnist>=3

@@ -1,35 +1,34 @@
-#!/usr/bin/env python3
 """
-analyse_steps.py — step-level prediction horizon.
+steps.py — step-level prediction horizon. (Previously analyse.py.)
 
-Round-level Delta t is quantised to communication rounds, so when
+Round-level delta-t is quantised to communication rounds, so when
 forgetting completes inside a single round the metric sits at its floor
 and cannot separate signals. This script recomputes the horizon in
-optimiser steps using the intra-round probes written by the client
-(steps_client*.csv), which makes the pre- versus post-training
-distinction quantitative rather than categorical.
+optimiser steps using the intra-round probes the client writes when run
+with --intra-round-eval (steps_client*.csv), which makes the pre- versus
+post-training distinction quantitative rather than categorical.
 
 Definitions (step-level analogues of the round-level ones):
-    t_forget_step(d) = first global step after domain d stops training at
+    t_forget_step(d) = first global step after block d stops training at
                        which its retained accuracy falls tau below its
                        running maximum.
-    t_signal_step(s) = the global step at which signal s fired, which for
-                       a pre-training signal is step 0 of the round it
-                       fired in, and for a post-training signal is the
-                       final step of that round.
-    Delta t_step     = t_forget_step - t_signal_step
+    t_signal_step(s) = the global step at which signal s fired: step 0 of
+                       its round for a pre-training signal, the final step
+                       of that round for a post-training one.
+    delta_t_step     = t_forget_step - t_signal_step
 
-Usage:
-    python3 analyse_steps.py --logs logs_dil/ --rounds-per-block 5 \
-                             --horizon logs_dil/horizon_dil.csv
+Needs horizon.csv from analysis.horizon for the round each signal fired.
+Task mode (split, domain) only.
+
+    python -m analysis.steps --logs logs/cifar100_domain
 """
 
 import argparse
 import csv
-import glob
-import math
 import os
 from collections import defaultdict
+
+from .common import fleet_series, load_run, read_clients
 
 TAU = 0.05
 
@@ -39,51 +38,35 @@ PRE_SIGNALS = {"new_loss", "new_entropy", "grad_norm_new", "grad_norm_old",
                "grad_cos", "grad_inner", "pred_dL_old"}
 
 
-def read_csvs(pattern):
-    out = {}
-    for path in sorted(glob.glob(pattern)):
-        cid = "".join(c for c in os.path.basename(path) if c.isdigit())
-        rows = []
-        with open(path) as f:
-            for row in csv.DictReader(f):
-                parsed = {}
-                for k, v in row.items():
-                    try:
-                        parsed[k] = float(v)
-                    except (TypeError, ValueError):
-                        parsed[k] = math.nan
-                rows.append(parsed)
-        out[cid] = rows
-    return out
-
-
-def fleet_steps(store, col):
-    """Average a column across clients, keyed by global step."""
-    acc = defaultdict(list)
-    for rows in store.values():
-        for r in rows:
-            v = r.get(col, math.nan)
-            if not math.isnan(v):
-                acc[int(r["global_step"])].append(v)
-    return {s: sum(v) / len(v) for s, v in sorted(acc.items())}
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--logs", default="logs_dil")
-    ap.add_argument("--rounds-per-block", type=int, default=5)
-    ap.add_argument("--num-domains", type=int, default=4)
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("--logs", required=True, help="one run directory")
     ap.add_argument("--tau", type=float, default=TAU)
     ap.add_argument("--horizon", default=None,
-                    help="horizon_table.csv from horizon.py, to convert "
-                         "round-level firings into step-level ones")
-    ap.add_argument("--out", default=None)
-    args = ap.parse_args()
+                    help="horizon.csv from analysis.horizon "
+                         "(default <logs>/horizon.csv)")
+    ap.add_argument("--out", default=None,
+                    help="default <logs>/steps_horizon.csv")
+    o = ap.add_argument_group("overrides (normally read from run_config.json)")
+    o.add_argument("--blocks", "--num-domains", dest="blocks", type=int,
+                   default=None)
+    o.add_argument("--rounds-per-block", type=int, default=None)
+    args = ap.parse_args(argv)
+    horizon = args.horizon or os.path.join(args.logs, "horizon.csv")
+    out = args.out or os.path.join(args.logs, "steps_horizon.csv")
 
-    steps = read_csvs(os.path.join(args.logs, "steps_client*.csv"))
+    run = load_run(args.logs, num_blocks=args.blocks,
+                   rounds_per_block=args.rounds_per_block)
+    print(run.describe())
+    if run.mode != "task":
+        raise SystemExit("step-level analysis supports task mode (split, "
+                         "domain) only")
+
+    steps = read_clients(args.logs, "steps")
     if not steps:
-        raise SystemExit(f"no steps_client*.csv in {args.logs} — was "
-                         "INTRA_ROUND_EVAL enabled for this run?")
+        raise SystemExit(f"no steps_client*.csv in {args.logs} — was the "
+                         "run started with --intra-round-eval?")
 
     # steps per round, taken from the data itself
     per_round = defaultdict(set)
@@ -95,11 +78,11 @@ def main():
 
     # ── step-level forgetting events ────────────────────────────────
     events = {}
-    for d in range(args.num_domains):
-        series = fleet_steps(steps, f"acc_task{d}")
+    for d in range(run.num_blocks):
+        series = fleet_series(steps, f"acc_task{d}", key="global_step")
         if not series:
             continue
-        end_step = (d + 1) * args.rounds_per_block * spr
+        end_step = (d + 1) * run.rounds_per_block * spr
         run_max, t_forget = -1.0, None
         for s, acc in series.items():
             run_max = max(run_max, acc)
@@ -118,13 +101,13 @@ def main():
         raise SystemExit("no step-level events found")
 
     # ── convert round-level firings to steps ────────────────────────
-    if not args.horizon or not os.path.exists(args.horizon):
-        print("\nNo --horizon table supplied; step-level events reported "
-              "above. Pass horizon_table.csv to score signals.")
+    if not os.path.exists(horizon):
+        print(f"\nNo {horizon}; step-level events reported above. Run "
+              "analysis.horizon first to score signals.")
         return
 
     fired = defaultdict(dict)       # signal -> event key -> round
-    with open(args.horizon) as f:
+    with open(horizon) as f:
         for row in csv.DictReader(f):
             if row["detected"] != "1":
                 continue
@@ -157,13 +140,12 @@ def main():
             summary.append((sig, when, m))
             print(f"{sig:<20}{when:>6}{m:>18.0f}{m / spr:>19.2f}")
 
-    if args.out:
-        with open(args.out, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["signal", "when", "domain", "fire_round",
-                        "fire_step", "t_forget_step", "delta_t_steps"])
-            w.writerows(rows_out)
-        print(f"\nwritten to {args.out}")
+    with open(out, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["signal", "when", "domain", "fire_round",
+                    "fire_step", "t_forget_step", "delta_t_steps"])
+        w.writerows(rows_out)
+    print(f"\nwritten to {out}")
 
     pre = [m for _, w, m in summary if w == "pre"]
     post = [m for _, w, m in summary if w == "post"]
@@ -171,7 +153,7 @@ def main():
         print(f"\npre-training signals:  mean {sum(pre)/len(pre):.0f} steps "
               f"of warning")
         print(f"post-training signals: mean {sum(post)/len(post):.0f} steps")
-        print("A positive gap here is the warning that round-level Delta t "
+        print("A positive gap here is the warning that round-level delta-t "
               "cannot express.")
 
 

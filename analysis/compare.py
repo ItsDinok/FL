@@ -1,23 +1,21 @@
-#!/usr/bin/env python3
 """
-compare_runs.py — join scored runs into one cross-condition table.
+compare.py — join scored runs into one cross-condition table.
 
-Reads the horizon.csv (and horizon_sweep.csv, signals_client*.csv) that
-horizon.py leaves in each run directory and produces:
+Reads the horizon.csv, horizon_sweep.csv and signals_client*.csv that a
+scored run directory holds, and produces:
 
-  1. per-signal detection rate and mean Delta t for every run, side by side
-  2. threshold robustness: the kappa range over which each signal holds
-     full detection, per run
-  3. gradient behaviour at transitions, per run — the mechanism comparison
-  4. a condition summary: events, best signal, cheapest full detector
+  1. per-signal detection rate and mean delta-t for every run, side by side
+  2. threshold robustness: the z range over which each signal holds full
+     detection, per run
+  3. gradient behaviour at transitions, per run (the mechanism comparison)
+  4. a condition summary: events, best signal, signals at full detection
 
 Seeds are averaged when several runs share a condition name, with the
 range reported, so repeated runs collapse into one column.
 
-    python compare_runs.py logs/cifar100_split logs/pathmnist_split \\
+    python -m analysis.compare logs/cifar100_split logs/pathmnist_split \\
         logs/cifar100_dirichlet --out comparison
-
-    python compare_runs.py --all          # every scored run under logs/
+    python -m analysis.compare --all          # every scored run under logs/
 
 Writes <out>_signals.csv, <out>_gradients.csv and <out>_summary.csv, and
 prints all three.
@@ -31,26 +29,7 @@ import os
 import re
 from collections import defaultdict
 
-ROUNDS_PER_BLOCK = 5
-
-
-# ── io ──────────────────────────────────────────────────────────────────
-def read_csv(path):
-    if not os.path.exists(path):
-        return []
-    out = []
-    with open(path) as f:
-        for row in csv.DictReader(f):
-            parsed = {}
-            for k, v in row.items():
-                try:
-                    parsed[k] = float(v)
-                except (TypeError, ValueError):
-                    parsed[k] = v
-                    if v in ("", None):
-                        parsed[k] = math.nan
-            out.append(parsed)
-    return out
+from .common import load_run, read_csv, transition_means
 
 
 def condition_name(run):
@@ -88,7 +67,7 @@ def signals_from_horizon(run):
 
 
 def robustness_from_sweep(run):
-    """{signal: (lowest kappa at 100%, highest kappa at 100%)}"""
+    """{signal: (lowest z at 100%, highest z at 100%)}"""
     rows = read_csv(os.path.join(run, "horizon_sweep.csv"))
     full = defaultdict(list)
     for r in rows:
@@ -98,34 +77,6 @@ def robustness_from_sweep(run):
         except (KeyError, TypeError, ValueError):
             continue
     return {s: (min(ks), max(ks)) for s, ks in full.items() if ks}
-
-
-def gradients_at_transitions(run, rounds_per_block=ROUNDS_PER_BLOCK):
-    """Mean cosine and inner product at transition rounds, across clients,
-    with the within-block mean for contrast."""
-    trans, within = defaultdict(list), defaultdict(list)
-    for path in sorted(glob.glob(os.path.join(run, "signals_client*.csv"))):
-        for r in read_csv(path):
-            try:
-                rd = int(float(r["round"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-            bucket = trans if (rd - 1) % rounds_per_block == 0 and rd > 1 \
-                else within
-            for k in ("grad_cos", "grad_inner", "pred_dL_old"):
-                v = r.get(k, math.nan)
-                if isinstance(v, float) and not math.isnan(v):
-                    bucket[k].append(v)
-    mean = lambda xs: sum(xs) / len(xs) if xs else math.nan
-    return {k: (mean(trans[k]), mean(within[k]))
-            for k in ("grad_cos", "grad_inner", "pred_dL_old")}
-
-
-def cost_from_horizon(run):
-    """Cheapest signal reaching full detection, from the printed cost
-    column if present in horizon_sweep, else None."""
-    rows = read_csv(os.path.join(run, "horizon.csv"))
-    return None if not rows else None   # cost lives in the log, not the CSV
 
 
 # ── aggregation across seeds ────────────────────────────────────────────
@@ -140,15 +91,18 @@ def merge(values):
             max(dets) - min(dets))
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("runs", nargs="*", help="run directories")
     ap.add_argument("--all", action="store_true",
                     help="every directory under logs/ containing horizon.csv")
     ap.add_argument("--logs-root", default="logs")
-    ap.add_argument("--rounds-per-block", type=int, default=ROUNDS_PER_BLOCK)
+    ap.add_argument("--rounds-per-block", type=int, default=None,
+                    help="override; normally read from each run's "
+                         "run_config.json")
     ap.add_argument("--out", default="comparison")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     runs = args.runs
     if args.all or not runs:
@@ -158,7 +112,7 @@ def main():
     runs = [r for r in runs if os.path.exists(os.path.join(r, "horizon.csv"))]
     if not runs:
         raise SystemExit("no scored runs found (need horizon.csv — run "
-                         "horizon.py or analyse.sh first)")
+                         "analysis.horizon or slurm/analyse.sh first)")
 
     # group by condition so repeated seeds collapse
     groups = defaultdict(list)
@@ -247,7 +201,10 @@ def main():
                   "inner_transition", "inner_within",
                   "forecast_transition", "forecast_within"]]
     for c in conds:
-        g = gradients_at_transitions(groups[c][0], args.rounds_per_block)
+        first = groups[c][0]
+        rpb = load_run(first,
+                       rounds_per_block=args.rounds_per_block).rounds_per_block
+        g = transition_means(first, rpb)
         ct, cw = g["grad_cos"]
         it, iw = g["grad_inner"]
         ft, fw = g["pred_dL_old"]
