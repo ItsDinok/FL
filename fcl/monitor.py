@@ -39,13 +39,18 @@ Signal taxonomy (all computed per client per round under one protocol):
 
 Anchors: at the final round of each task the monitor snapshots (a) a small
 fixed set of that task's images, (b) their activations at probe layers,
-(c) per-class CLS prototypes, and (d) the current weights (subset). All
+(c) per-class prototypes of the final embedding, and (d) the current
+weights (subset). All
 later drift/CKA/divergence values are measured against these snapshots, so
 each signal answers: "how far has the model moved from the state that
 solved task T?"
 
 Which parameters and layers are probed is model-specific and comes from
-fcl.config.MODELS.
+fcl.config.MODELS. A layer's output is reduced to one vector per image by
+its shape: the CLS token of a transformer block (batch, tokens, dim), the
+spatial mean of a convolutional stage (batch, channels, h, w). All
+measurements run in eval mode, so BatchNorm statistics are never updated
+by monitoring.
 """
 
 import random
@@ -77,6 +82,17 @@ def signal_columns(probe_layers):
     ]
 
 
+def summarise(out):
+    """One vector per image from a layer's output."""
+    if isinstance(out, (tuple, list)):
+        out = out[0]
+    if out.dim() == 4:                   # (B, C, H, W): convolutional stage
+        return out.mean(dim=(2, 3))
+    if out.dim() == 3:                   # (B, tokens, D): transformer block
+        return out[:, 0, :]              # the CLS token
+    return out.flatten(1)
+
+
 def _linear_cka(X: torch.Tensor, Y: torch.Tensor) -> float:
     """Linear CKA between two [N, D] activation matrices."""
     X = X - X.mean(dim=0, keepdim=True)
@@ -88,7 +104,7 @@ def _linear_cka(X: torch.Tensor, Y: torch.Tensor) -> float:
 
 class SignalMonitor:
     def __init__(self, model: nn.Module, lr: float,
-                 param_filters, probe_layers,
+                 param_filters, probe_layers, final_layer,
                  buffer_capacity: int = 512,
                  anchors_per_task: int = 64,
                  probe_batches: int = 4,
@@ -119,12 +135,15 @@ class SignalMonitor:
         self._prev_round_w = None   # weights at end of previous round
         self._task_end_w = None     # weights at end of previous task
 
-        # forward hooks capture CLS token at probe layers + final embedding
+        # forward hooks record the probe layers and the final embedding,
+        # but only during the monitor's own forward passes (_embed)
         self._acts = {}
-        enc = model.encoder
-        for name, idx in self.probe_layers.items():
-            enc.layers[idx].register_forward_hook(self._make_hook(name))
-        enc.ln.register_forward_hook(self._make_hook("final"))
+        self._capturing = False
+        for name, path in self.probe_layers.items():
+            model.get_submodule(path).register_forward_hook(
+                self._make_hook(name))
+        model.get_submodule(final_layer).register_forward_hook(
+            self._make_hook("final"))
 
     @property
     def device(self):
@@ -134,7 +153,8 @@ class SignalMonitor:
 
     def _make_hook(self, name):
         def hook(_m, _i, out):
-            self._acts[name] = out[:, 0, :].detach()   # CLS token
+            if self._capturing:
+                self._acts[name] = summarise(out).detach()
         return hook
 
     # ── low-level helpers ────────────────────────────────────────────────
@@ -180,11 +200,15 @@ class SignalMonitor:
 
     @torch.no_grad()
     def _embed(self, x):
-        """Forward pass returning dict of CLS activations at probe layers."""
+        """Forward pass returning {layer: one vector per image}."""
         was = self.model.training
         self.model.eval()
         self._acts.clear()
-        self.model(x)
+        self._capturing = True
+        try:
+            self.model(x)
+        finally:
+            self._capturing = False
         out = {k: v.clone() for k, v in self._acts.items()}
         if was:
             self.model.train()

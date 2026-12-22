@@ -3,10 +3,11 @@ config.py — everything an experiment varies, in one place.
 
 The client, the server and the Slurm launcher all build their settings
 from here, so they cannot disagree about client count, block schedule or
-log location. A run is identified by dataset, scenario and an optional
-tag; its outputs land in logs/<dataset>_<scenario>[_<tag>]/, and the
-server records the full configuration there as run_config.json so the
-analysis scripts never have to be told it again.
+log location. A run is identified by dataset, scenario, model (when it
+is not the default ViT) and an optional tag; its outputs land in
+logs/<dataset>_<scenario>[_<model>][_<tag>]/, and the server records the
+full configuration there as run_config.json so the analysis scripts
+never have to be told it again.
 
     python -m fcl.config --dataset pacs --scenario domain   # print the plan
     python -m fcl.server --dataset pacs --scenario domain
@@ -15,6 +16,8 @@ analysis scripts never have to be told it again.
 The model registry lives here too, because the signal monitor's parameter
 filters and probe layers are architecture-specific: swapping the backbone
 means swapping them with it.
+
+    python -m fcl.config --fetch-weights --model resnet50   # cache weights
 """
 
 import argparse
@@ -23,34 +26,72 @@ import os
 
 RUN_CONFIG = "run_config.json"
 
-# ViT-B/16. param_filters picks the parameters the monitor tracks for the
-# gradient and weight-space signals (head, last two encoder blocks,
-# position embedding, CLS token); probe_layers are the encoder blocks
-# whose CLS activations feed layer-wise CKA.
+# Each model names, by module path:
+#   param_filters  the parameters the monitor tracks for the gradient and
+#                  weight-space signals (matched as substrings of names)
+#   probe_layers   the layers whose activations feed layer-wise CKA; the
+#                  keys become the cka_<key> columns
+#   final_layer    the layer giving the final embedding (prototypes,
+#                  centroid, cka_final)
+#   head           the classifier replaced for the dataset's classes
+# A layer's output becomes one vector per image: the CLS token for a
+# transformer block, the spatial mean for a convolutional stage.
+
+# ViT-B/16: head, last two of twelve encoder blocks, position embedding
+# and CLS token; CKA after blocks 4, 8 and 12.
 _VIT_B_16 = dict(
+    arch="vit_b_16",
     param_filters=("heads", "encoder.layers.encoder_layer_10",
                    "encoder.layers.encoder_layer_11",
                    "encoder.pos_embedding", "class_token"),
-    probe_layers={"block3": 3, "block7": 7, "block11": 11},
+    probe_layers={"block3": "encoder.layers.encoder_layer_3",
+                  "block7": "encoder.layers.encoder_layer_7",
+                  "block11": "encoder.layers.encoder_layer_11"},
+    final_layer="encoder.ln",
+    head="heads.head",
 )
 
+# ResNets: classifier and last stage (for ResNet-50 the last 3 of 16
+# blocks, about the same share of depth as the ViT's last 2 of 12); CKA
+# after stages 2, 3 and 4. BatchNorm statistics are averaged by FedAvg
+# like any other weights, and the monitor measures in eval mode, so it
+# never changes them.
+_RESNET = dict(
+    param_filters=("fc", "layer4"),
+    probe_layers={"layer2": "layer2", "layer3": "layer3", "layer4": "layer4"},
+    final_layer="avgpool",
+    head="fc",
+)
+
+DEFAULT_MODEL = "vit_b_16"
 MODELS = {
-    "vit_b_16": dict(_VIT_B_16, pretrained=True),
-    "vit_b_16_scratch": dict(_VIT_B_16, pretrained=False),
+    # ImageNet-1k top-1 (torchvision): ViT-B/16 V1 81.1%, ResNet-50 V2
+    # 80.9%, so the architecture ablation does not also change how good
+    # the pretraining is. ResNet-50 V1 (76.1%) would.
+    "vit_b_16": dict(_VIT_B_16, weights="ViT_B_16_Weights.IMAGENET1K_V1"),
+    "vit_b_16_scratch": dict(_VIT_B_16, weights=None),
+    "resnet50": dict(_RESNET, arch="resnet50",
+                     weights="ResNet50_Weights.IMAGENET1K_V2"),
+    "resnet50_scratch": dict(_RESNET, arch="resnet50", weights=None),
+    "resnet18": dict(_RESNET, arch="resnet18",
+                     weights="ResNet18_Weights.IMAGENET1K_V1"),
 }
 
 
 def build_model(name, num_classes):
     """Returns a CPU model; the client moves it to the GPU inside a slot."""
     import torch.nn as nn
-    from torchvision.models import vit_b_16, ViT_B_16_Weights
+    import torchvision.models as tvm
 
     if name not in MODELS:
         raise KeyError(f"unknown model {name!r}; available: {sorted(MODELS)}")
-    weights = (ViT_B_16_Weights.IMAGENET1K_V1
-               if MODELS[name]["pretrained"] else None)
-    model = vit_b_16(weights=weights)
-    model.heads.head = nn.Linear(model.heads.head.in_features, num_classes)
+    spec = MODELS[name]
+    weights = tvm.get_weight(spec["weights"]) if spec["weights"] else None
+    model = getattr(tvm, spec["arch"])(weights=weights)
+    parent, _, attr = spec["head"].rpartition(".")
+    owner = model.get_submodule(parent) if parent else model
+    old = getattr(owner, attr)
+    setattr(owner, attr, nn.Linear(old.in_features, num_classes))
     return model
 
 
@@ -61,7 +102,7 @@ def add_arguments(ap: argparse.ArgumentParser):
                    choices=["split", "domain", "dirichlet"])
     g.add_argument("--tag", default=None,
                    help="suffix for the log directory, e.g. seed1337")
-    g.add_argument("--model", default="vit_b_16", choices=sorted(MODELS))
+    g.add_argument("--model", default=DEFAULT_MODEL, choices=sorted(MODELS))
     g.add_argument("--clients", type=int, default=3)
     g.add_argument("--blocks", type=int, default=4)
     g.add_argument("--rounds-per-block", type=int, default=5)
@@ -102,6 +143,8 @@ def add_arguments(ap: argparse.ArgumentParser):
 
 def logs_dir(args) -> str:
     name = f"{args.dataset}_{args.scenario}"
+    if args.model != DEFAULT_MODEL:      # keeps the ViT runs' folder names
+        name += f"_{args.model}"
     if args.tag:
         name += f"_{args.tag}"
     return os.path.join("logs", name)
@@ -167,10 +210,18 @@ def main(argv=None):
     ap.add_argument("--launch-info", action="store_true",
                     help="print '<clients> <logs dir> <dataset>' for the "
                          "Slurm launcher and exit")
+    ap.add_argument("--fetch-weights", action="store_true",
+                    help="download the model's pretrained weights into the "
+                         "cache, so clients never race to fetch them")
     add_arguments(ap)
     a = ap.parse_args(argv)
     if a.launch_info:
         print(a.clients, logs_dir(a), a.dataset)
+        return
+    if a.fetch_weights:
+        build_model(a.model, 10)
+        print(f"{a.model}: weights "
+              f"{'ready' if MODELS[a.model]['weights'] else 'not needed'}")
         return
     print(summarise(a, make_scenario(a)))
 

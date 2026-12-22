@@ -122,7 +122,8 @@ class SignalClient(fl.client.NumPyClient):
         self.monitor = SignalMonitor(
             self.model, lr=args.lr, seed=cid, batch_size=args.batch_size,
             param_filters=model_cfg["param_filters"],
-            probe_layers=model_cfg["probe_layers"])
+            probe_layers=model_cfg["probe_layers"],
+            final_layer=model_cfg["final_layer"])
         self._cache = {}
         self.units = scenario.eval_units()
         self.unit_names = [scenario.unit_name(u) for u in self.units]

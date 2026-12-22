@@ -45,6 +45,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fcl import config
+from fcl.monitor import summarise
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -106,12 +107,13 @@ def main(argv=None):
 
     def hook(name):
         def f(_m, _i, out):
-            acts[name] = out[:, 0, :].detach()
+            acts[name] = summarise(out).detach()
         return f
 
-    handles = [model.encoder.layers[i].register_forward_hook(hook(n))
-               for n, i in model_cfg["probe_layers"].items()]
-    handles.append(model.encoder.ln.register_forward_hook(hook("final")))
+    handles = [model.get_submodule(path).register_forward_hook(hook(n))
+               for n, path in model_cfg["probe_layers"].items()]
+    handles.append(model.get_submodule(model_cfg["final_layer"])
+                   .register_forward_hook(hook("final")))
 
     # ── primitive operations ────────────────────────────────────────
     def fwd_probe():

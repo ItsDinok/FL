@@ -2,7 +2,7 @@
 
 Which signal gives the earliest and most reliable warning of catastrophic
 forgetting in federated continual learning, and at what cost? Each client
-trains a ViT-B/16 through a sequence of blocks (new classes, new domains
+trains a model (ViT-B/16 by default, or a ResNet) through a sequence of blocks (new classes, new domains
 or shifting class mixes), computes about twenty candidate signals every
 round, and logs them next to its retained accuracy. Afterwards the
 analysis measures how many rounds of warning each signal gave before
@@ -12,7 +12,7 @@ forgetting actually happened (the prediction horizon, delta-t).
 
 ```
 fcl/                the experiment
-  config.py         every flag, the model registry, run_config.json
+  config.py         every flag, the model registry (ViTs, ResNets), run_config.json
   datasets.py       dataset registry (CIFAR, PACS, EuroSAT, MedMNIST, ...)
   scenarios.py      split / domain / dirichlet block schedules
   monitor.py        the signal monitor: what gets measured each round
@@ -22,6 +22,7 @@ analysis/           offline scoring of finished runs (Python 3 only)
   horizon.py        round-level delta-t: the main result
   steps.py          step-level delta-t (runs with --intra-round-eval)
   compare.py        side-by-side tables across runs and seeds
+  steps_summary.py  step-level results across runs and seeds
   common.py         shared CSV and run-config helpers
 tools/              occasional jobs, not part of a normal run
   fetch_data.py     download and check every dataset
@@ -29,6 +30,7 @@ tools/              occasional jobs, not part of a normal run
   write_distributions.py  rebuild class proportions for old Dirichlet runs
 slurm/              cluster job scripts (submit from the repo root)
   run.sh  analyse.sh  fetch.sh
+  batches.sh        queue many runs, one dataset at a time (run with bash)
 ```
 
 Everything runs as a module from the repository root, e.g.
@@ -63,7 +65,8 @@ mount and e-mail address are repeated at the top of each script in
 
 ## What a run writes
 
-`logs/<dataset>_<scenario>[_<tag>]/`
+`logs/<dataset>_<scenario>[_<model>][_<tag>]/`, where the model appears
+only when it is not the default ViT-B/16.
 
 | File | Written by | Contents |
 |---|---|---|
@@ -92,7 +95,7 @@ block; pass `--rounds-per-block` if that is wrong.
 
 - **Dataset:** add a `register(DatasetSpec(...))` entry in `fcl/datasets.py`.
 - **Scenario:** subclass `Scenario` in `fcl/scenarios.py` and add it to `_SCENARIOS` and to `--scenario`'s choices in `fcl/config.py`.
-- **Model:** add an entry to `MODELS` in `fcl/config.py` with the parameters and layers the monitor should probe. The monitor's forward hooks assume a torchvision ViT (`model.encoder.layers`, `model.encoder.ln`).
+- **Model:** add an entry to `MODELS` in `fcl/config.py`: the torchvision constructor and weights, and by module path the classifier to replace, the parameters the monitor tracks and the layers it probes. Available now: `vit_b_16`, `vit_b_16_scratch`, `resnet50`, `resnet50_scratch`, `resnet18`.
 
 ## Local setup
 

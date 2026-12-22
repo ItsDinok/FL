@@ -24,6 +24,7 @@
 #   sbatch slurm/run.sh --dataset pacs     --scenario domain --port 8081
 #   sbatch slurm/run.sh --dataset cifar100 --scenario dirichlet --alpha 0.05 \
 #                       --tag a005 --port 8082
+#   sbatch slurm/run.sh --dataset cifar100 --scenario split --model resnet50
 #
 # Jobs that may share a node need different --port values. The container
 # image and mount lines above are the same in every script in slurm/;
@@ -55,8 +56,10 @@ if ls "\$LOGDIR"/metrics_client*.csv > /dev/null 2>&1; then
 fi
 mkdir -p "\$LOGDIR"
 
-# fetch or verify the data once, so clients cannot race on the archive
+# fetch or verify the data and the model's pretrained weights once, so
+# clients cannot race to download them
 python -m fcl.datasets --download "\$DATASET"
+python -m fcl.config --fetch-weights $ARGS
 
 python -m fcl.server $ARGS > "\$LOGDIR/server_\${SLURM_JOB_ID}.log" 2>&1 &
 sleep 30
